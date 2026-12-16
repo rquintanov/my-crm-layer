@@ -170,10 +170,21 @@ function isPlaceholderEmail(email) {
 }
 const realEmail = (email) => (isPlaceholderEmail(email) ? null : String(email).trim());
 
-/* Clave de teléfono: últimos 9 dígitos (es como compara Clientify) */
+/* Teléfonos de relleno (600000000, 666666666, 123456789...): varios clientes reales
+ * del CRM los tienen, así que no sirven para identificar a nadie */
+function isPlaceholderPhone(key) {
+  return /^(\d)\1{8}$/.test(key)          // 666666666
+    || /^\d0{8}$/.test(key)               // 600000000
+    || /^\d{2}0{7}$/.test(key)            // 610000000
+    || ["123456789", "987654321", "012345678"].includes(key);
+}
+
+/* Clave de teléfono: últimos 9 dígitos (es como compara Clientify). null si no sirve para buscar */
 function phoneKey(phone) {
   const d = String(phone || "").replace(/\D/g, "");
-  return d.length >= 9 ? d.slice(-9) : null;
+  if (d.length < 9) return null;
+  const key = d.slice(-9);
+  return isPlaceholderPhone(key) ? null : key;
 }
 
 /* Fecha prevista de cierre: solo si es válida y futura (si no, el deal nace "Vencido") */
