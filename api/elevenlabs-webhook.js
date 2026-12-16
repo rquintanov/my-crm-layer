@@ -155,37 +155,127 @@ const CF_NAMES = {
   urgencia: process.env.CLIENTIFY_CF_URGENCIA_NAME || ""
 };
 
+
+/* ───────────── Datos del lead ───────────── */
+
+/* Emails de relleno que Karla inventa cuando el cliente no da email
+ * (no_email@kruceros.com, no-email@..., sinemail@...). No se guardan ni se usan
+ * para buscar: con la API 1 un email así fusionó decenas de clientes en un solo contacto. */
+function isPlaceholderEmail(email) {
+  const e = String(email || "").trim().toLowerCase();
+  if (!e || !e.includes("@")) return true;
+  const [local, domain] = e.split("@");
+  if (domain === "kruceros.com") return true; // ningún cliente tiene email de Kruceros
+  return /^(no|sin|none|null|test|ninguno|noemail|sinemail)([-_.]?(e?-?mail|correo))?$/.test(local);
+}
+const realEmail = (email) => (isPlaceholderEmail(email) ? null : String(email).trim());
+
+/* Clave de teléfono: últimos 9 dígitos (es como compara Clientify) */
+function phoneKey(phone) {
+  const d = String(phone || "").replace(/\D/g, "");
+  return d.length >= 9 ? d.slice(-9) : null;
+}
+
+/* Fecha prevista de cierre: solo si es válida y futura (si no, el deal nace "Vencido") */
+function futureIsoDate(v) {
+  const s = isoDateOrUndefined(v);
+  if (!s) return undefined;
+  return s >= new Date().toISOString().slice(0, 10) ? s : undefined;
+}
+
+/* ───────────── Búsqueda de contacto existente ─────────────
+ * La API 1 de Clientify fusionaba sola los contactos con el mismo email/teléfono al crearlos.
+ * La API 2 no, así que lo hacemos aquí: primero por teléfono y, si no, por email real. */
+const CONTACT_FIELDS = "id,created,first_name,last_name,owner_id,owner_name,emails,phones";
+// Un contacto con muchos teléfonos es una fusión errónea (p. ej. el de "no_email"): no se reutiliza
+const MAX_PHONES_TRUSTED = Number(process.env.DEDUP_MAX_PHONES || 3);
+
+const contactHasPhone = (c, key) => (c.phones || []).some(p => phoneKey(p.phone) === key);
+const contactHasEmail = (c, email) =>
+  (c.emails || []).some(e => String(e.email || "").toLowerCase() === String(email).toLowerCase());
+
+async function findExistingContact({ phone, email }) {
+  const key = phoneKey(phone);
+  const mail = realEmail(email);
+  const ignored = [];
+
+  const pick = (list, matches, by) => {
+    // Ordenados por creación ascendente: nos quedamos con el más antiguo que sea fiable
+    for (const c of list.filter(matches)) {
+      if ((c.phones || []).length > MAX_PHONES_TRUSTED) { ignored.push(c.id); continue; }
+      return { contact: c, matchedBy: by, ignored };
+    }
+    return null;
+  };
+
+  if (key) {
+    const r = await api("get", `/contacts/?phone=${key}&order_by=created&page_size=50&fields=${CONTACT_FIELDS}`);
+    const found = pick(r?.results || [], c => contactHasPhone(c, key), "phone");
+    if (found) return found;
+  }
+  if (mail) {
+    const r = await api("get", `/contacts/?query=${encodeURIComponent(mail)}&order_by=created&page_size=50&fields=${CONTACT_FIELDS}`);
+    const found = pick(r?.results || [], c => contactHasEmail(c, mail), "email");
+    if (found) return found;
+  }
+  return { contact: null, matchedBy: null, ignored };
+}
+
 /* ───────────── API helpers ───────────── */
-async function createContact({ first_name, last_name, email, phone, source, tags }, trace) {
-  // POST /v2/contacts/ solo admite datos básicos; email, teléfono y tags van como sub-recursos
+async function createContact({ first_name, last_name, email, phone, source }, trace) {
+  // POST /v2/contacts/ solo admite datos básicos; email y teléfono van como sub-recursos
   const contact = await api("post", "/contacts/", {
     first_name,
     last_name,
     contact_source: source || "AI Agent"
   });
-  const id = contact.id;
-
-  if (email) await soft("contact.email", () => api("post", `/contacts/${id}/emails/`, { email, type: 4 /* Main */ }), trace);
-  if (phone) await soft("contact.phone", () => api("post", `/contacts/${id}/phones/`, { phone: String(phone), type: 2 /* Mobile */ }), trace);
-  for (const name of normalizeTags(tags)) {
-    await soft(`contact.tag:${name}`, () => api("post", `/contacts/${id}/tags/`, { name }), trace);
-  }
+  await addContactDetails(contact, { email, phone }, trace);
   return contact;
 }
 
-async function addNote(contactId, text, trace) {
-  if (!text) return;
-  return soft("contact.note", () =>
-    api("post", `/contacts/${contactId}/note/`, { name: "Datos del Agente", comment: text }), trace);
+/* Añade email/teléfono si el contacto aún no los tiene */
+async function addContactDetails(contact, { email, phone }, trace) {
+  const id = contact.id;
+  const mail = realEmail(email);
+  const key = phoneKey(phone);
+  if (mail && !contactHasEmail(contact, mail)) {
+    await soft("contact.email", () => api("post", `/contacts/${id}/emails/`, { email: mail, type: 4 /* Main */ }), trace);
+  }
+  if (phone && !(key && contactHasPhone(contact, key))) {
+    await soft("contact.phone", () => api("post", `/contacts/${id}/phones/`, { phone: String(phone), type: 2 /* Mobile */ }), trace);
+  }
 }
 
-async function updateCustomFields(contactId, map, trace) {
+async function addTags(contactId, tags, trace) {
+  for (const name of normalizeTags(tags)) {
+    await soft(`contact.tag:${name}`, () => api("post", `/contacts/${contactId}/tags/`, { name }), trace);
+  }
+}
+
+async function addNote(contactId, title, text, trace) {
+  if (!text) return;
+  return soft("contact.note", () =>
+    api("post", `/contacts/${contactId}/note/`, { name: title, comment: text }), trace);
+}
+
+/* Crea o actualiza los campos personalizados (en un contacto existente pueden estar ya) */
+async function upsertCustomFields(contactId, map, isExisting, trace) {
   const entries = Object.entries(map)
     .map(([k, v]) => ({ field: CF_NAMES[k], value: v }))
     .filter(e => e.field && e.value !== undefined && e.value !== null && e.value !== "");
+  if (!entries.length) return;
+
+  let current = new Map();
+  if (isExisting) {
+    const r = await soft("contact.customfields.read", () =>
+      api("get", `/contacts/${contactId}/customfields/?page_size=250`), trace);
+    current = new Map((r?.results || []).map(v => [v.field, v.id]));
+  }
   for (const { field, value } of entries) {
-    await soft(`contact.customfield:${field}`, () =>
-      api("post", `/contacts/${contactId}/customfields/`, { field, value: String(value) }), trace);
+    const existingId = current.get(field);
+    await soft(`contact.customfield:${field}`, () => existingId
+      ? api("patch", `/contacts/${contactId}/customfields/${existingId}/`, { value: String(value) })
+      : api("post", `/contacts/${contactId}/customfields/`, { field, value: String(value) }), trace);
   }
 }
 
@@ -209,6 +299,14 @@ async function resolveDealStage() {
   return stageCache;
 }
 
+/* Deal abierto (status 1) del contacto en el embudo de Karla, el más reciente */
+async function findOpenDeal(contactId, pipelineId) {
+  const r = await api("get", `/contacts/${contactId}/deals/?page_size=100&fields=id,created,status,pipeline_id,owner_id,owner,owner_name`);
+  return (r?.results || [])
+    .filter(d => Number(d.status) === 1 && Number(d.pipeline_id) === Number(pipelineId))
+    .sort((a, b) => String(b.created).localeCompare(String(a.created)))[0] || null;
+}
+
 async function createDeal({ contactId, name, amount = 0, stage, fecha }) {
   const body = {
     name,
@@ -217,7 +315,7 @@ async function createDeal({ contactId, name, amount = 0, stage, fecha }) {
     pipeline_id: stage.pipeline_id,
     pipeline_stage_desc: stage.stage_name
   };
-  const expected = isoDateOrUndefined(fecha);
+  const expected = futureIsoDate(fecha);
   if (expected) body.expected_closed_date = expected;
   return api("post", "/deals/", body);
 }
@@ -235,21 +333,39 @@ function getAgentEmails() {
   return raw ? raw.split(",").map(s => s.trim()).filter(Boolean) : [];
 }
 
-function pickEmailByHash(contactId, emails) {
-  if (!emails.length) return null;
-  const n = Number(String(contactId).replace(/[^\d]/g, "")) || 0;
-  return emails[n % emails.length];
+/* email → id de los usuarios activos de la cuenta (una sola llamada, cacheada 10 min) */
+let usersCache = null, usersCacheAt = 0;
+async function getActiveUsersByEmail() {
+  if (usersCache && Date.now() - usersCacheAt < 10 * 60 * 1000) return usersCache;
+  const map = new Map();
+  let path = "/users/?is_active=true&page_size=250&fields=id,email";
+  for (let i = 0; path && i < 10; i++) {
+    const r = await api("get", path);
+    for (const u of r?.results || []) if (u.email) map.set(String(u.email).toLowerCase(), String(u.id));
+    path = r?.next ? r.next.replace(/^https?:\/\/[^/]+\/v2/, "") : null;
+  }
+  usersCache = map; usersCacheAt = Date.now();
+  return map;
 }
 
-/* email → id de usuario de Clientify (cacheado). Si no se encuentra, null. */
-const userIdCache = new Map();
-async function resolveUserIdByEmail(email) {
-  if (userIdCache.has(email)) return userIdCache.get(email);
-  const data = await api("get", `/users/?search=${encodeURIComponent(email)}&fields=id,email,username`);
-  const match = (data?.results || []).find(u => String(u.email || "").toLowerCase() === email.toLowerCase());
-  const id = match ? String(match.id) : null;
-  userIdCache.set(email, id);
-  return id;
+/* Comerciales del reparto que existen y están activos en Clientify: [{email, id}] */
+async function getAgents(trace) {
+  const emails = getAgentEmails();
+  if (!emails.length) return { agents: [], missing: [] };
+  const users = await soft("users.read", () => getActiveUsersByEmail(), trace) || new Map();
+  const agents = [], missing = [];
+  for (const email of emails) {
+    const id = users.get(email.toLowerCase());
+    if (id) agents.push({ email, id }); else missing.push(email);
+  }
+  if (missing.length) console.warn("Comerciales del reparto que no existen o no están activos:", missing.join(", "));
+  return { agents, missing };
+}
+
+function pickAgentByHash(contactId, agents) {
+  if (!agents.length) return null;
+  const n = Number(String(contactId).replace(/[^\d]/g, "")) || 0;
+  return agents[n % agents.length];
 }
 
 /* ───────────── Validaciones ───────────── */
@@ -292,18 +408,31 @@ export default async function handler(req, res) {
     if (pErr) return res.status(400).json({ error: pErr });
 
     const trace = [];
-
-    /* ─── Crear contacto ─── */
     const {
       name, last_name, email, phone, summary, source, tags,
       destino_crucero, fecha_crucero, adultos, ninos, urgencia_compra
     } = payload;
-
     const { first_name, last_name: ln } = splitName(name, last_name);
-    const contact = await createContact({ first_name, last_name: ln, email, phone, source, tags }, trace);
+
+    /* ─── ¿Ya existe este cliente? ─── */
+    // Si la búsqueda falla, se crea el contacto igualmente: nunca se pierde un lead
+    const lookup = await soft("contact.lookup", () => findExistingContact({ phone, email }), trace)
+      || { contact: null, matchedBy: null, ignored: [] };
+    const isExisting = !!lookup.contact;
+
+    let contact;
+    if (isExisting) {
+      contact = lookup.contact;
+      await addContactDetails(contact, { email, phone }, trace);
+    } else {
+      contact = await createContact({ first_name, last_name: ln, email, phone, source }, trace);
+    }
+    await addTags(contact.id, tags, trace);
 
     // El resumen va en la nota (POST /v2/contacts/ no admite "summary")
+    const nombreLlamada = [first_name, ln].filter(Boolean).join(" ");
     const nota =
+      (isExisting ? `Nueva llamada de un cliente que ya existía en el CRM.\n- Nombre indicado en la llamada: ${nombreLlamada}\n` : "") +
       `Datos del lead:\n` +
       (destino_crucero ? `- Destino crucero: ${destino_crucero}\n` : "") +
       (fecha_crucero   ? `- Fecha crucero: ${fecha_crucero}\n`   : "") +
@@ -312,42 +441,33 @@ export default async function handler(req, res) {
       (urgencia_compra ? `- Urgencia de compra: ${urgencia_compra}\n` : "") +
       (summary ? `- Resumen: ${summary}\n` : "");
 
-    await addNote(contact.id, nota, trace);
-    await updateCustomFields(contact.id, {
+    await addNote(contact.id, isExisting ? "Datos del Agente (nueva llamada)" : "Datos del Agente", nota, trace);
+    await upsertCustomFields(contact.id, {
       destino  : destino_crucero,
       fecha    : cleanDate(fecha_crucero),
       adultos  : normalizeInt(adultos),
       ninos    : normalizeInt(ninos),
       urgencia : urgencia_compra
-    }, trace);
+    }, isExisting, trace);
 
     /* ─── Reparto ─── */
-    // Se elige por hash; si ese email no existe en Clientify (baja, errata) se pasa al siguiente
-    const emails = getAgentEmails();
-    const intendedOwnerEmail = pickEmailByHash(contact.id, emails);
-    let chosenOwnerEmail = null, chosenOwnerId = null;
-    const skippedOwnerEmails = [];
-    if (intendedOwnerEmail) {
-      const start = emails.indexOf(intendedOwnerEmail);
-      for (let i = 0; i < emails.length && !chosenOwnerId; i++) {
-        const candidate = emails[(start + i) % emails.length];
-        const id = await soft(`owner.resolve:${candidate}`, () => resolveUserIdByEmail(candidate), trace);
-        if (id) { chosenOwnerEmail = candidate; chosenOwnerId = id; }
-        else {
-          skippedOwnerEmails.push(candidate);
-          console.warn(`No existe usuario de Clientify con email ${candidate}; se prueba el siguiente`);
-        }
-      }
-    }
-    const ownerValue = chosenOwnerId; // V2 acepta id, email o username; usamos el id ya verificado
+    // Cliente que ya existía: se queda con su comercial si sigue en el reparto.
+    // Si no (baja, o no tenía), se elige por hash entre los comerciales activos.
+    const { agents, missing: missingAgents } = await getAgents(trace);
+    const existingOwnerId = isExisting && contact.owner_id != null ? String(contact.owner_id) : null;
+    const keptAgent = existingOwnerId ? agents.find(a => a.id === existingOwnerId) : null;
+    const chosen = keptAgent || pickAgentByHash(contact.id, agents);
+    const chosenOwnerId = chosen?.id || null;
+    const chosenOwnerEmail = chosen?.email || null;
+    const ownerKept = !!keptAgent;
 
-    /* ─── Asignar owner al CONTACTO ─── */
+    /* ─── Owner del CONTACTO ─── */
     let contactOwnerAfter = ownerOf(contact);
-    if (ownerValue) {
+    if (chosenOwnerId && !ownerKept) {
       // Responde con un texto ("Owner changed to: ..."), así que se verifica leyendo el contacto.
       // En V2 los GET de detalle exigen ?fields=
       const changed = await soft("contact.owner", () =>
-        api("put", `/contacts/${contact.id}/owner/`, { owner: String(ownerValue) }), trace);
+        api("put", `/contacts/${contact.id}/owner/`, { owner: chosenOwnerId }), trace);
       if (changed !== null) {
         const read = await soft("contact.owner.verify", () =>
           api("get", `/contacts/${contact.id}/?fields=id,owner,owner_id,owner_name`), trace);
@@ -355,21 +475,31 @@ export default async function handler(req, res) {
       }
     }
 
-    /* ─── Crear DEAL ─── */
-    let deal = null, dealOwnerAfter = null;
+    /* ─── DEAL: reutilizar el abierto o crear uno nuevo ─── */
+    let deal = null, dealOwnerAfter = null, dealReused = false;
     const stage = await resolveDealStage();
 
     if (stage) {
-      const amount = process.env.DEFAULT_DEAL_AMOUNT ? Number(process.env.DEFAULT_DEAL_AMOUNT) : 0;
-      const dealName = `Crucero: ${destino_crucero || "Destino"} · ${cleanDate(fecha_crucero) || "Fecha"}`;
-      deal = await createDeal({ contactId: contact.id, name: dealName, amount, stage, fecha: fecha_crucero });
+      const openDeal = isExisting
+        ? await soft("deal.lookup", () => findOpenDeal(contact.id, stage.pipeline_id), trace)
+        : null;
+
+      if (openDeal) {
+        // El cliente ya tiene una oportunidad abierta: se le añade la nota en vez de duplicarla
+        deal = openDeal; dealReused = true;
+        await soft("deal.note", () =>
+          api("post", `/deals/${deal.id}/note/`, { name: "Nueva llamada a Karla", comment: nota }), trace);
+      } else {
+        const amount = process.env.DEFAULT_DEAL_AMOUNT ? Number(process.env.DEFAULT_DEAL_AMOUNT) : 0;
+        const dealName = `Crucero: ${destino_crucero || "Destino"} · ${cleanDate(fecha_crucero) || "Fecha"}`;
+        deal = await createDeal({ contactId: contact.id, name: dealName, amount, stage, fecha: fecha_crucero });
+      }
       dealOwnerAfter = ownerOf(deal);
 
       // Si no hereda el owner, se fuerza. Ojo: en deals, un owner que no resuelve NO da error (se ignora)
-      const alreadyOk = chosenOwnerId ? dealOwnerAfter.id === chosenOwnerId : false;
-      if (ownerValue && !alreadyOk) {
+      if (chosenOwnerId && dealOwnerAfter.id !== chosenOwnerId) {
         const patched = await soft("deal.owner", () =>
-          api("patch", `/deals/${deal.id}/`, { owner: String(ownerValue) }), trace);
+          api("patch", `/deals/${deal.id}/`, { owner: chosenOwnerId }), trace);
         if (patched) dealOwnerAfter = ownerOf(patched);
       }
     } else {
@@ -381,17 +511,19 @@ export default async function handler(req, res) {
       ok: true,
       base: CLIENTIFY_BASE,
       contactId: contact.id,
+      contactReused: isExisting,
+      matchedBy: lookup.matchedBy,
+      ignoredMergedContacts: lookup.ignored,
       dealId: deal?.id || null,
+      dealReused,
       contactOwnerId: contactOwnerAfter?.id || null,
-      contactOwnerUsername: contactOwnerAfter?.username || null,
       contactOwnerName: contactOwnerAfter?.name || null,
       dealOwnerId: dealOwnerAfter?.id || null,
-      dealOwnerUsername: dealOwnerAfter?.username || null,
       dealOwnerName: dealOwnerAfter?.name || null,
-      intendedOwnerEmail,
       chosenOwnerEmail,
       chosenOwnerId,
-      skippedOwnerEmails,
+      ownerKept,
+      missingAgents,
       ownerMatches: {
         contact: chosenOwnerId ? contactOwnerAfter?.id === chosenOwnerId : null,
         deal   : chosenOwnerId && deal ? dealOwnerAfter?.id === chosenOwnerId : null

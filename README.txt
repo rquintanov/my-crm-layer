@@ -2,7 +2,9 @@ ElevenLabs (agente Karla) -> Clientify  |  API V2
 ==================================================
 
 Endpoint: POST /api/elevenlabs-webhook  (Vercel)
-Crea contacto + nota + campos personalizados, asigna comercial y crea deal.
+Si el cliente ya existe (mismo teléfono o mismo email real) reutiliza su contacto,
+su comercial y su oportunidad abierta; si no, crea contacto + nota + campos,
+asigna comercial y crea deal. Los emails de relleno (no_email@kruceros.com...) se ignoran.
 Docs API V2: https://api-plus.clientify.com/api/docs/v2/overview/
 
 Variables de entorno (Vercel)
@@ -20,6 +22,8 @@ CLIENTIFY_CF_NINOS_NAME, CLIENTIFY_CF_URGENCIA_NAME
                             Opcionales. NOMBRE del campo personalizado (en V2 ya no se usa el id)
 ELEVENLABS_SECRET           Opcional. Se compara con la cabecera x-elevenlabs-secret
 DRY_RUN                     "true" para no tocar Clientify
+DEDUP_MAX_PHONES            Opcional (por defecto 3). Un contacto con más teléfonos se
+                            considera una fusión errónea y no se reutiliza
 
 Comprobar la configuracion (solo lectura, no crea nada)
 -------------------------------------------------------
